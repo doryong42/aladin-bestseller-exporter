@@ -1,0 +1,11 @@
+# 저장된 API 키 (로컬 전용)
+config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+
+# 생성된 엑셀 파일
+aladin_bestseller_*.xlsx
