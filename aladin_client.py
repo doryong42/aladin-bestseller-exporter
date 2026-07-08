@@ -45,6 +45,7 @@ def fetch_bestsellers(
         "output": "js",
         "Version": API_VERSION,
         "outofStockfilter": 0,
+        "OptResult": "customerReviewRank",
     }
 
     response = requests.get(API_URL, params=params, timeout=DEFAULT_TIMEOUT)

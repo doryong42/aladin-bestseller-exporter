@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from aladin_client import (
@@ -13,10 +14,45 @@ from aladin_client import (
 )
 from categories import build_category_options, filter_options, load_categories
 from config import load_config, save_config
-from excel_export import default_output_path, export_bestsellers_to_excel
+from excel_export import (
+    default_output_path,
+    export_grouped_to_excel,
+)
 
 APP_TITLE = f"알라딘 베스트셀러 {DEFAULT_BESTSELLER_COUNT}권 → 엑셀"
 MALLS = ["국내도서", "외국도서", "전자책"]
+DEFAULT_STEADY_YEARS = 3
+
+
+def _parse_pub_year(pub_date: str) -> int | None:
+    if not pub_date:
+        return None
+    text = str(pub_date).strip()[:4]
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def split_by_pubdate(
+    items: list[dict], threshold_years: int
+) -> tuple[list[dict], list[dict]]:
+    """Split items into (bestseller_recent, steadyseller_old).
+
+    Books whose publication year is <= (current_year - threshold_years)
+    are treated as steady sellers.
+    """
+    current_year = datetime.now().year
+    cutoff = current_year - threshold_years
+    recent: list[dict] = []
+    steady: list[dict] = []
+    for item in items:
+        year = _parse_pub_year(item.get("pubDate", ""))
+        if year is not None and year <= cutoff:
+            steady.append(item)
+        else:
+            recent.append(item)
+    return recent, steady
 
 
 class AladinBestsellerApp(tk.Tk):
@@ -28,9 +64,12 @@ class AladinBestsellerApp(tk.Tk):
 
         self.categories = load_categories()
         self.current_items: list[dict] = []
+        self.current_bestsellers: list[dict] = []
+        self.current_steadysellers: list[dict] = []
         self.current_meta: dict = {}
         self.current_category_label = "전체 (종합)"
         self._category_options: list[tuple[str, int]] = []
+        self.steady_years_var = tk.IntVar(value=DEFAULT_STEADY_YEARS)
 
         self._build_ui()
         self._load_saved_settings()
@@ -124,6 +163,19 @@ class AladinBestsellerApp(tk.Tk):
             command=self._export_excel,
         ).pack(side=tk.LEFT, padx=(8, 0))
 
+        ttk.Label(action_frame, text="스테디셀러 기준 (출간 후 N년 이상):").pack(
+            side=tk.LEFT, padx=(16, 4)
+        )
+        steady_spin = ttk.Spinbox(
+            action_frame,
+            from_=1,
+            to=30,
+            width=4,
+            textvariable=self.steady_years_var,
+            command=self._resplit_and_render,
+        )
+        steady_spin.pack(side=tk.LEFT)
+
         self.status_var = tk.StringVar(value="카테고리를 선택한 뒤 조회를 눌러주세요.")
         ttk.Label(action_frame, textvariable=self.status_var).pack(
             side=tk.LEFT, padx=(16, 0)
@@ -132,31 +184,55 @@ class AladinBestsellerApp(tk.Tk):
         preview_frame = ttk.LabelFrame(root, text="미리보기", padding=10)
         preview_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
 
-        columns = ("rank", "title", "author", "publisher", "priceSales", "salesPoint")
-        self.tree = ttk.Treeview(
-            preview_frame,
-            columns=columns,
-            show="headings",
-            height=16,
+        self.preview_notebook = ttk.Notebook(preview_frame)
+        self.preview_notebook.pack(fill=tk.BOTH, expand=True)
+
+        self.tree_best = self._build_preview_tree(self.preview_notebook, "베스트셀러")
+        self.tree_steady = self._build_preview_tree(self.preview_notebook, "스테디셀러")
+
+    def _build_preview_tree(self, parent: ttk.Notebook, tab_title: str) -> ttk.Treeview:
+        frame = ttk.Frame(parent)
+        parent.add(frame, text=tab_title)
+
+        columns = (
+            "rank",
+            "title",
+            "author",
+            "publisher",
+            "pubDate",
+            "priceSales",
+            "salesPoint",
+            "customerReviewRank",
         )
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=16)
         headings = {
             "rank": ("순위", 50),
-            "title": ("도서명", 320),
-            "author": ("저자", 120),
-            "publisher": ("출판사", 110),
+            "title": ("도서명", 280),
+            "author": ("저자", 110),
+            "publisher": ("출판사", 100),
+            "pubDate": ("출간일", 90),
             "priceSales": ("판매가", 80),
             "salesPoint": ("세일즈포인트", 100),
+            "customerReviewRank": ("별점", 60),
+        }
+        center_cols = {
+            "rank",
+            "pubDate",
+            "priceSales",
+            "salesPoint",
+            "customerReviewRank",
         }
         for col, (text, width) in headings.items():
-            self.tree.heading(col, text=text)
-            self.tree.column(col, width=width, anchor=tk.W if col != "rank" else tk.CENTER)
+            tree.heading(col, text=text)
+            tree.column(
+                col, width=width, anchor=tk.CENTER if col in center_cols else tk.W
+            )
 
-        tree_scroll = ttk.Scrollbar(
-            preview_frame, orient=tk.VERTICAL, command=self.tree.yview
-        )
-        self.tree.configure(yscrollcommand=tree_scroll.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        return tree
 
         footer = ttk.Label(
             root,
@@ -286,20 +362,35 @@ class AladinBestsellerApp(tk.Tk):
     def _on_fetch_success(self, items: list[dict], meta: dict, label: str) -> None:
         self.current_items = items
         self.current_meta = meta
-        self._render_preview(items)
+        self._resplit_and_render()
         category_name = meta.get("search_category_name") or label
         self.status_var.set(
-            f"{category_name} · {len(items)}권 조회 완료 (총 {meta.get('total_results', len(items))}건)"
+            f"{category_name} · 베스트셀러 {len(self.current_bestsellers)}권 / "
+            f"스테디셀러 {len(self.current_steadysellers)}권 (총 {len(items)}권 조회)"
         )
 
     def _on_fetch_error(self, message: str) -> None:
         self.status_var.set(message)
         messagebox.showerror("조회 오류", message)
 
-    def _render_preview(self, items: list[dict]) -> None:
-        self.tree.delete(*self.tree.get_children())
+    def _resplit_and_render(self) -> None:
+        if not self.current_items:
+            return
+        try:
+            years = int(self.steady_years_var.get())
+        except (TypeError, tk.TclError):
+            years = DEFAULT_STEADY_YEARS
+        recent, steady = split_by_pubdate(self.current_items, years)
+        self.current_bestsellers = recent
+        self.current_steadysellers = steady
+        self._render_preview(self.tree_best, recent)
+        self._render_preview(self.tree_steady, steady)
+
+    def _render_preview(self, tree: ttk.Treeview, items: list[dict]) -> None:
+        tree.delete(*tree.get_children())
         for item in items:
-            self.tree.insert(
+            rating = item.get("customerReviewRank", "")
+            tree.insert(
                 "",
                 tk.END,
                 values=(
@@ -307,8 +398,12 @@ class AladinBestsellerApp(tk.Tk):
                     item.get("title", ""),
                     item.get("author", ""),
                     item.get("publisher", ""),
+                    item.get("pubDate", ""),
                     item.get("priceSales", ""),
                     item.get("salesPoint", ""),
+                    f"{rating:.1f}"
+                    if isinstance(rating, (int, float)) and rating
+                    else rating,
                 ),
             )
 
@@ -330,10 +425,28 @@ class AladinBestsellerApp(tk.Tk):
         from pathlib import Path as _Path
 
         try:
-            export_bestsellers_to_excel(
-                self.current_items,
+            years = int(self.steady_years_var.get())
+        except (TypeError, tk.TclError):
+            years = DEFAULT_STEADY_YEARS
+
+        cutoff_year = datetime.now().year - years
+        groups = [
+            (
+                "베스트셀러",
+                self.current_bestsellers,
+                [f"분류 기준: 출간연도 > {cutoff_year} (최근 {years}년 이내)"],
+            ),
+            (
+                "스테디셀러",
+                self.current_steadysellers,
+                [f"분류 기준: 출간연도 ≤ {cutoff_year} (출간 {years}년 이상 경과)"],
+            ),
+        ]
+
+        try:
+            export_grouped_to_excel(
+                groups,
                 output_path=_Path(path),
-                sheet_title="베스트셀러",
                 meta=self.current_meta,
             )
         except Exception as exc:  # noqa: BLE001
@@ -341,7 +454,12 @@ class AladinBestsellerApp(tk.Tk):
             return
 
         self.status_var.set(f"엑셀 저장 완료: {path}")
-        messagebox.showinfo("저장 완료", f"엑셀 파일을 저장했습니다.\n\n{path}")
+        messagebox.showinfo(
+            "저장 완료",
+            f"엑셀 파일을 저장했습니다.\n\n{path}\n\n"
+            f"- 베스트셀러 시트: {len(self.current_bestsellers)}권\n"
+            f"- 스테디셀러 시트: {len(self.current_steadysellers)}권",
+        )
 
 
 def main() -> None:
